@@ -1,0 +1,550 @@
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
+
+// === MOCK DATA =============================================================
+// Simulating data you would get back from a StashDB search.
+const MOCK_STASHDB_RESULTS = [
+  { id: 1001, title: "The Midnight Gardener", studio: "Emerald Arts", year: 2024, tags: ["Outdoor", "Solo"], poster: "https://placehold.co/120x180/1a1a1a/fff?text=Scene+1001" },
+  { id: 1002, title: "City Lights", studio: "Neon Dreams Studio", year: 2023, tags: ["Night", "Couple"], poster: "https://placehold.co/120x180/1a1a1a/fff?text=Scene+1002" },
+  { id: 1003, title: "Desert Heat", studio: "Sunburst Productions", year: 2022, tags: ["Trio", "Desert"], poster: "https://placehold.co/120x180/1a1a1a/fff?text=Scene+1003" },
+  { id: 1004, title: "Office Hours", studio: "Corporate Clips", year: 2024, tags: ["Office", "Roleplay"], poster: "https://placehold.co/120x180/1a1a1a/fff?text=Scene+1004" },
+  { id: 1005, title: "Winter Cabin", studio: "Snowflake Media", year: 2023, tags: ["Cabin", "Intense"], poster: "https://placehold.co/120x180/1a1a1a/fff?text=Scene+1005" },
+];
+
+// === FIREBASE SETUP (Mandatory for persistence) =============================
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth'; 
+import { getFirestore, doc, setDoc, getDoc, onSnapshot } from 'firebase/firestore';
+
+// Global variables (set by environment)
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'stashrequest-default';
+const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+const LLM_API_KEY = ""; // Using the environment-provided key
+
+// === UTILITY COMPONENTS ====================================================
+
+/** A custom modal/dialog component to replace alert()/confirm() */
+const Modal = ({ title, message, onConfirm, onCancel, showCancel = false }) => {
+  if (!message) return null;
+
+  return (
+    <div className="fixed inset-0 bg-gray-900 bg-opacity-75 flex items-center justify-center z-50 p-4">
+      <div className="bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 rounded-xl shadow-2xl w-full max-w-sm">
+        <div className="p-6">
+          <h3 className="text-xl font-bold mb-3 border-b border-gray-200 dark:border-gray-700 pb-2">{title}</h3>
+          <p className="mb-6">{message}</p>
+          <div className={`flex ${showCancel ? 'justify-between' : 'justify-center'} space-x-3`}>
+            {showCancel && (
+              <button
+                onClick={onCancel}
+                className="flex-1 px-4 py-2 bg-gray-500 hover:bg-gray-600 rounded-lg text-white font-medium transition duration-200"
+              >
+                Cancel
+              </button>
+            )}
+            <button
+              onClick={onConfirm}
+              className={`flex-1 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 rounded-lg text-white font-medium transition duration-200 ${!showCancel ? 'w-full' : ''}`}
+            >
+              OK
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+// === MAIN APPLICATION COMPONENT =============================================
+
+function App() {
+  const [db, setDb] = useState(null);
+  const [auth, setAuth] = useState(null);
+  const [userId, setUserId] = useState(null);
+  const [isAuthReady, setIsAuthReady] = useState(false);
+
+  const [whisparrUrl, setWhisparrUrl] = useState('');
+  const [apiKey, setApiKey] = useState('');
+  const [defaultRootFolderPath, setDefaultRootFolderPath] = useState('/data/media/adult');
+  const [defaultProfileId, setDefaultProfileId] = useState(1); // Placeholder for Quality Profile ID
+
+  const [isConfigured, setIsConfigured] = useState(false);
+  const [currentPage, setCurrentPage] = useState('config');
+  const [searchTerm, setSearchTerm] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [modal, setModal] = useState({ title: '', message: '', onConfirm: null, showCancel: false });
+
+  // === GEMINI SYNOPSIS STATE ===
+  const [synopsisLoading, setSynopsisLoading] = useState(false);
+  const [activeSynopsisId, setActiveSynopsisId] = useState(null);
+  const [activeSynopsisText, setActiveSynopsisText] = useState('');
+
+  // === UTILITY FUNCTIONS ====================================================
+
+  const fetchWithRetry = async (url, options, retries = 3) => {
+    for (let i = 0; i < retries; i++) {
+      try {
+        const response = await fetch(url, options);
+        if (response.status !== 429) { // Not a rate limit error
+          return response;
+        }
+        // Handle rate limit: exponential backoff
+        const delay = Math.pow(2, i) * 1000 + Math.random() * 1000;
+        await new Promise(resolve => setTimeout(resolve, delay));
+      } catch (error) {
+        if (i === retries - 1) throw error;
+      }
+    }
+    throw new Error('API request failed after multiple retries.');
+  };
+
+  // === GEMINI API INTEGRATION ===============================================
+
+  const generateSynopsis = async (scene) => {
+    if (synopsisLoading) return;
+
+    // Reset previous synopsis and set loading state for the current scene
+    setActiveSynopsisId(scene.id);
+    setActiveSynopsisText('');
+    setSynopsisLoading(true);
+
+    const userQuery = `Write a single, exciting, 2-sentence movie-style synopsis for the following adult scene. The synopsis should be evocative but non-explicit. Title: "${scene.title}", Studio: "${scene.studio}", Tags: ${scene.tags.join(', ')}.`;
+    const systemPrompt = "You are a creative, evocative, and discreet movie synopsis writer. Your output must be a single, short paragraph, non-explicit, and suitable for a PG-13 audience, focusing on the mood and scenario.";
+
+    const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-05-20:generateContent?key=${LLM_API_KEY}`;
+    
+    const payload = {
+        contents: [{ parts: [{ text: userQuery }] }],
+        systemInstruction: {
+            parts: [{ text: systemPrompt }]
+        },
+    };
+
+    try {
+        const response = await fetchWithRetry(apiUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        });
+
+        if (!response.ok) {
+            throw new Error(`API call failed with status: ${response.status}`);
+        }
+
+        const result = await response.json();
+        const text = result.candidates?.[0]?.content?.parts?.[0]?.text || "Could not generate synopsis.";
+        
+        setActiveSynopsisText(text);
+
+    } catch (error) {
+        console.error("Gemini API Error:", error);
+        setActiveSynopsisText("Failed to generate synopsis. Please check the network connection.");
+    } finally {
+        setSynopsisLoading(false);
+    }
+  };
+
+
+  // === FIREBASE INITIALIZATION & AUTH =======================================
+
+  useEffect(() => {
+    // 1. Initialize Firebase
+    if (Object.keys(firebaseConfig).length === 0) {
+      console.warn("Firebase config is empty. Using in-memory state only.");
+      setIsAuthReady(true);
+      return;
+    }
+
+    try {
+      const app = initializeApp(firebaseConfig);
+      const firestore = getFirestore(app);
+      const authentication = getAuth(app);
+
+      setDb(firestore);
+      setAuth(authentication);
+
+      // 2. Auth state change listener
+      const unsubscribe = onAuthStateChanged(authentication, async (user) => {
+        if (!user) {
+          // Attempt to sign in with custom token or anonymously
+          try {
+            if (initialAuthToken) {
+              await signInWithCustomToken(authentication, initialAuthToken);
+            } else {
+              await signInAnonymously(authentication);
+            }
+          } catch (error) {
+            console.error("Firebase Auth Error:", error);
+          }
+        }
+        setUserId(authentication.currentUser?.uid || crypto.randomUUID());
+        setIsAuthReady(true);
+      });
+
+      return () => unsubscribe();
+    } catch (e) {
+      console.error("Failed to initialize Firebase:", e);
+      setIsAuthReady(true);
+    }
+  }, []);
+
+  // === DATA PERSISTENCE (Load and Save Config) =============================
+
+  const configDocRef = useMemo(() => {
+    if (db && userId) {
+      // Private data location
+      return doc(db, `artifacts/${appId}/users/${userId}/config/whisparr-settings`);
+    }
+    return null;
+  }, [db, userId]);
+
+  // Load configuration on auth ready
+  useEffect(() => {
+    if (!isAuthReady || !configDocRef) return;
+
+    const unsubscribe = onSnapshot(configDocRef, (docSnap) => {
+      if (docSnap.exists()) {
+        const data = docSnap.data();
+        setWhisparrUrl(data.whisparrUrl || '');
+        setApiKey(data.apiKey || '');
+        setDefaultRootFolderPath(data.defaultRootFolderPath || '/data/media/adult');
+        setDefaultProfileId(data.defaultProfileId || 1);
+        setIsConfigured(!!data.whisparrUrl && !!data.apiKey);
+      } else {
+        setIsConfigured(false);
+      }
+    }, (error) => {
+      console.error("Error listening to config document:", error);
+    });
+
+    return () => unsubscribe();
+  }, [isAuthReady, configDocRef]);
+
+  const saveConfig = async () => {
+    if (!configDocRef) {
+      setModal({ title: 'Error', message: 'Database not initialized.', onConfirm: () => setModal({ message: '' }) });
+      return;
+    }
+    try {
+      await setDoc(configDocRef, {
+        whisparrUrl,
+        apiKey,
+        defaultRootFolderPath,
+        defaultProfileId
+      });
+      setModal({ title: 'Success', message: 'Configuration saved successfully. You can now search for media!', onConfirm: () => setModal({ message: '' }) });
+      setIsConfigured(true);
+      setCurrentPage('search');
+    } catch (error) {
+      console.error("Error saving configuration:", error);
+      setModal({ title: 'Error', message: 'Failed to save configuration. Check console for details.', onConfirm: () => setModal({ message: '' }) });
+    }
+  };
+
+
+  // === WHISPARR REQUEST LOGIC =============================================
+
+  const performWhisparrRequest = async (scene) => {
+    setLoading(true);
+
+    const cleanUrl = whisparrUrl.replace(/\/$/, '');
+    const apiUrl = `${cleanUrl}/api/v3/movie?apikey=${apiKey}`;
+
+    // Whisparr v3 uses 'movie' endpoint (similar to Radarr) for scenes/titles.
+    // The key piece of information is the TMDB ID, which we map to the StashDB ID here.
+    const requestBody = {
+      title: scene.title,
+      // Whisparr uses the TMDB Id equivalent from the metadata provider (StashDB).
+      // We will assume 'tmdbId' is the field used by the API for the external ID.
+      tmdbId: scene.id,
+      // Required parameters for *Arr applications:
+      qualityProfileId: defaultProfileId, // Quality profile ID (e.g., 1 for Standard)
+      rootFolderPath: defaultRootFolderPath, // Root path where media is stored
+      monitored: true,
+      addOptions: {
+        searchForMovie: true, // Immediately search for the content
+        ignoreEpisodesWithFiles: false,
+        ignoreEpisodesWithoutFiles: false
+      }
+    };
+
+    try {
+      const response = await fetch(apiUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          // 'X-Api-Key': apiKey // API key can be in header or query string, using query for simplicity
+        },
+        body: JSON.stringify(requestBody),
+      });
+
+      setLoading(false);
+
+      if (response.ok) {
+        setModal({
+          title: 'Request Sent',
+          message: `Successfully sent request for "${scene.title}" to Whisparr!`,
+          onConfirm: () => setModal({ message: '' })
+        });
+      } else {
+        const errorText = await response.text();
+        setModal({
+          title: 'API Error',
+          message: `Whisparr request failed (${response.status} ${response.statusText}). Response: ${errorText}. Please check your URL/API Key.`,
+          onConfirm: () => setModal({ message: '' })
+        });
+      }
+    } catch (error) {
+      setLoading(false);
+      console.error("Network or Fetch Error:", error);
+      setModal({
+        title: 'Network Error',
+        message: `Could not connect to Whisparr at ${whisparrUrl}. Check the host URL and ensure it's accessible.`,
+        onConfirm: () => setModal({ message: '' })
+      });
+    }
+  };
+
+  // === UI LOGIC =============================================================
+
+  const filteredResults = useMemo(() => {
+    if (!searchTerm) return MOCK_STASHDB_RESULTS;
+    const lowerCaseSearch = searchTerm.toLowerCase();
+    return MOCK_STASHDB_RESULTS.filter(scene =>
+      scene.title.toLowerCase().includes(lowerCaseSearch) ||
+      scene.studio.toLowerCase().includes(lowerCaseSearch) ||
+      scene.tags.some(tag => tag.toLowerCase().includes(lowerCaseSearch))
+    );
+  }, [searchTerm]);
+
+  // --- Scene Card Component (moved inline for single file mandate) ---
+  const SceneCard = ({ scene }) => {
+    const isSynopsisActive = activeSynopsisId === scene.id;
+
+    return (
+        <div
+            key={scene.id}
+            className="bg-gray-800 rounded-xl shadow-lg hover:shadow-indigo-500/50 transition duration-300 overflow-hidden flex flex-col"
+        >
+            <div className="relative w-full h-48 sm:h-64 bg-gray-900 flex items-center justify-center">
+              {/* Poster Image */}
+              <img
+                src={scene.poster}
+                alt={scene.title}
+                className="w-full h-full object-cover"
+                onError={(e) => { e.target.onerror = null; e.target.src = `https://placehold.co/120x180/1a1a1a/fff?text=${scene.title.substring(0, 10).trim()}` }}
+              />
+            </div>
+            <div className="p-4 flex flex-col flex-grow">
+              <p className="text-lg font-bold text-white leading-tight mb-1">{scene.title}</p>
+              <p className="text-sm text-indigo-400 mb-2">{scene.studio} ({scene.year})</p>
+              <div className="flex flex-wrap gap-1 text-xs text-gray-400 mb-3">
+                {scene.tags.map(tag => (
+                  <span key={tag} className="bg-gray-700 px-2 py-0.5 rounded-full">{tag}</span>
+                ))}
+              </div>
+
+              {/* LLM Synopsis Area */}
+              {isSynopsisActive && (
+                <div className="mt-2 p-3 bg-gray-700 rounded-lg">
+                    {synopsisLoading ? (
+                        <p className="text-sm text-yellow-400 italic">Generating synopsis...</p>
+                    ) : (
+                        <p className="text-sm text-gray-200">{activeSynopsisText}</p>
+                    )}
+                </div>
+              )}
+
+              <button
+                onClick={() => generateSynopsis(scene)}
+                disabled={synopsisLoading}
+                className="mt-3 w-full py-2 text-sm bg-yellow-500 text-gray-900 font-medium rounded-lg hover:bg-yellow-600 transition duration-200 disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                {synopsisLoading && isSynopsisActive ? '✨ Generating...' : '✨ Generate Synopsis'}
+              </button>
+
+              <button
+                onClick={() => performWhisparrRequest(scene)}
+                disabled={loading}
+                className="mt-3 w-full py-2 bg-pink-600 text-white font-medium rounded-lg hover:bg-pink-700 transition duration-200 disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                {loading ? 'Requesting...' : 'Request Scene'}
+              </button>
+            </div>
+          </div>
+    )
+  }
+  // -----------------------------------------------------------------
+
+  const renderConfigPage = () => (
+    <div className="p-6 space-y-6 max-w-xl mx-auto">
+      <h2 className="text-2xl font-extrabold text-indigo-400">StashRequest Configuration</h2>
+      <p className="text-gray-400">Connect this frontend to your Whisparr instance.</p>
+
+      <div className="space-y-4">
+        <label className="block">
+          <span className="text-sm font-medium text-gray-300">Whisparr Host URL (e.g., `http://192.168.1.10:6969`)</span>
+          <input
+            type="url"
+            value={whisparrUrl}
+            onChange={(e) => setWhisparrUrl(e.target.value)}
+            className="mt-1 block w-full bg-gray-700 border-gray-600 rounded-lg shadow-sm text-white p-3 focus:ring-indigo-500 focus:border-indigo-500"
+            placeholder="http://whisparr.local:6969"
+            required
+          />
+        </label>
+
+        <label className="block">
+          <span className="text-sm font-medium text-gray-300">API Key (from Whisparr Settings)</span>
+          <input
+            type="text"
+            value={apiKey}
+            onChange={(e) => setApiKey(e.target.value)}
+            className="mt-1 block w-full bg-gray-700 border-gray-600 rounded-lg shadow-sm text-white p-3 focus:ring-indigo-500 focus:border-indigo-500"
+            placeholder="a1b2c3d4e5f6g7h8i9j0"
+            required
+          />
+        </label>
+
+        <label className="block">
+          <span className="text-sm font-medium text-gray-300">Default Root Folder Path</span>
+          <input
+            type="text"
+            value={defaultRootFolderPath}
+            onChange={(e) => setDefaultRootFolderPath(e.target.value)}
+            className="mt-1 block w-full bg-gray-700 border-gray-600 rounded-lg shadow-sm text-white p-3 focus:ring-indigo-500 focus:border-indigo-500"
+            title="This must match a path configured in Whisparr's Media Management settings."
+            required
+          />
+        </label>
+
+        <label className="block">
+          <span className="text-sm font-medium text-gray-300">Default Quality Profile ID</span>
+          <input
+            type="number"
+            value={defaultProfileId}
+            onChange={(e) => setDefaultProfileId(parseInt(e.target.value, 10) || 1)}
+            className="mt-1 block w-full bg-gray-700 border-gray-600 rounded-lg shadow-sm text-white p-3 focus:ring-indigo-500 focus:border-indigo-500"
+            title="1 is typically the default profile. Find the ID in your Whisparr settings."
+            required
+          />
+        </label>
+      </div>
+
+      <button
+        onClick={saveConfig}
+        disabled={!whisparrUrl || !apiKey || loading}
+        className="w-full py-3 bg-indigo-600 text-white font-bold rounded-lg shadow-md hover:bg-indigo-700 transition duration-200 disabled:opacity-50"
+      >
+        {loading ? 'Saving...' : 'Save Configuration'}
+      </button>
+    </div>
+  );
+
+  const renderSearchPage = () => (
+    <div className="p-4 sm:p-6 space-y-6">
+      <div className="flex flex-col sm:flex-row gap-4 items-center">
+        <input
+          type="search"
+          value={searchTerm}
+          onChange={(e) => setSearchTerm(e.target.value)}
+          className="w-full bg-gray-700 border-gray-600 rounded-lg shadow-md text-white p-3 focus:ring-indigo-500 focus:border-indigo-500 transition duration-200"
+          placeholder="Search for scenes, studios, or tags (e.g., 'Midnight', 'Emerald Arts')"
+        />
+        <button
+          onClick={() => setSearchTerm('')}
+          className="px-4 py-3 bg-gray-600 text-white font-medium rounded-lg hover:bg-gray-700 transition duration-200 shrink-0"
+        >
+          Clear
+        </button>
+      </div>
+
+      <h3 className="text-xl font-semibold text-gray-200">
+        {searchTerm ? `Results for "${searchTerm}"` : 'Popular Searches (Mock Data)'}
+      </h3>
+
+      <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-4">
+        {filteredResults.map((scene) => (
+          <SceneCard key={scene.id} scene={scene} />
+        ))}
+        {filteredResults.length === 0 && (
+          <p className="text-gray-400 col-span-full text-center py-10">No results found. Try a different search term or check the configuration.</p>
+        )}
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="min-h-screen bg-gray-900 text-gray-100 font-sans p-0 m-0">
+      <style>{`
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800&display=swap');
+        body { font-family: 'Inter', sans-serif; }
+      `}</style>
+      {modal.message && (
+        <Modal
+          title={modal.title}
+          message={modal.message}
+          onConfirm={modal.onConfirm}
+          showCancel={modal.showCancel}
+          onCancel={modal.onCancel}
+        />
+      )}
+
+      {/* Header/Navigation */}
+      <header className="bg-gray-800 shadow-xl sticky top-0 z-10">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-3 flex justify-between items-center">
+          <h1 className="text-3xl font-extrabold text-white tracking-tight">
+            Stash<span className="text-pink-500">Request</span>
+          </h1>
+          <nav className="flex items-center space-x-3">
+            <button
+              onClick={() => setCurrentPage('search')}
+              disabled={!isConfigured}
+              className={`px-4 py-2 rounded-lg font-medium transition duration-200 ${
+                currentPage === 'search'
+                  ? 'bg-pink-600 text-white shadow-md'
+                  : 'text-gray-300 hover:text-white hover:bg-gray-700 disabled:opacity-50'
+              }`}
+              title={!isConfigured ? "Configure Whisparr first" : "Search for media"}
+            >
+              Search
+            </button>
+            <button
+              onClick={() => setCurrentPage('config')}
+              className={`px-4 py-2 rounded-lg font-medium transition duration-200 ${
+                currentPage === 'config'
+                  ? 'bg-indigo-600 text-white shadow-md'
+                  : 'text-gray-300 hover:text-white hover:bg-gray-700'
+              }`}
+            >
+              Settings
+            </button>
+          </nav>
+        </div>
+      </header>
+
+      <main className="max-w-7xl mx-auto pb-10">
+        {!isAuthReady && (
+          <div className="text-center p-10 text-xl font-medium text-indigo-400">
+            Loading application...
+          </div>
+        )}
+        {isAuthReady && currentPage === 'config' && renderConfigPage()}
+        {isAuthReady && currentPage === 'search' && !isConfigured && (
+          <div className="text-center p-10 bg-gray-800 m-6 rounded-xl shadow-lg">
+            <p className="text-xl font-semibold text-red-400 mb-4">Configuration Required</p>
+            <p className="text-gray-300">Please go to the **Settings** page and enter your Whisparr Host URL and API Key to start requesting content.</p>
+          </div>
+        )}
+        {isAuthReady && currentPage === 'search' && isConfigured && renderSearchPage()}
+      </main>
+
+      {/* Footer showing User ID for sharing/debugging */}
+      <footer className="bg-gray-800 text-gray-500 text-xs text-center py-2 fixed bottom-0 w-full z-10">
+        User ID: {userId || 'Authenticating...'} | App ID: {appId}
+      </footer>
+    </div>
+  );
+}
+
+export default App;
